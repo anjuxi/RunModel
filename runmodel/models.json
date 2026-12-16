@@ -1,0 +1,54 @@
+{
+  "MiniMind2_R1": {
+    "file": "MiniMind2-R1.gguf",
+    "note": "MiniMind2 R1, small reasoning model"
+  },
+  "Qwen3_4B": {
+    "file": "Qwen3-4B-Q4_K_M.gguf",
+    "note": "Qwen3 4B, general chat"
+  },
+  "Qwen35_9B": {
+    "file": "Qwen3.5-9B-Q4_K_M.gguf",
+    "note": "Qwen3.5 9B, general chat; used by ClenWT (port 8080)"
+  },
+  "MiniCPM5_1B": {
+    "file": "MiniCPM5-1B-F16.gguf",
+    "note": "MiniCPM5 1B; used by ClenWT (port 8081)"
+  },
+  "MiniCPM5_2B": {
+    "file": "MiniCPM5-2B-Q4_K_M.gguf",
+    "note": "MiniCPM5 2B"
+  },
+  "Phi_4_mini": {
+    "file": "Phi-4-mini-instruct-Q4_K_M.gguf",
+    "note": "Phi-4 mini instruct; used by ClenWT (port 8082)"
+  },
+  "DeepSeek_R1_7B": {
+    "file": "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+    "note": "DeepSeek R1 distill Qwen 7B"
+  },
+  "GLM_4_9B": {
+    "file": "glm-4-9b-chat.Q4_K.gguf",
+    "note": "GLM-4 9B chat"
+  },
+  "F5_TTS_Base": {
+    "file": "f5-tts-v1-base-f16.gguf",
+    "note": "F5-TTS base (speech, needs audio.cpp)"
+  },
+  "Qwen3_TTS_1.7B": {
+    "file": "qwen3-tts-12hz-1.7b-base-q4_k.gguf",
+    "note": "Qwen3-TTS 1.7B base (speech, needs audio.cpp)"
+  },
+  "VoxCPM2": {
+    "file": "VoxCPM2.BF16.gguf",
+    "note": "VoxCPM2 speech language backbone (needs audio.cpp)"
+  },
+  "Ovis_Image": {
+    "file": "ovis_image-Q4_0.gguf",
+    "note": "Ovis-Image 7B text-to-image (needs stable-diffusion.cpp)"
+  },
+  "KimiK3_MMProj": {
+    "file": "mmproj-BF16.gguf",
+    "note": "Kimi-K3 vision projector (needs Kimi-K3 main model)"
+  }
+}

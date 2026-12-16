@@ -1,0 +1,9 @@
+include LICENSE
+include main.py
+include readme.md
+include readme_CN.md
+include tutorial.md
+recursive-include runmodel *.py
+recursive-include runmodel *.json
+recursive-include runmodel/runtime *
+recursive-include tests *.py
