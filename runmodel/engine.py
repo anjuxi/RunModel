@@ -412,13 +412,6 @@ class Engine:
             print(dim("自动最优模式：") + red("GPU") + dim(label[3:]), flush=True)
         else:
             print(dim(f"自动最优模式：{label}"), flush=True)
-        print(
-            dim(f"当前预算（按空闲内存实时计算）：可用 {free_now:.2f} GiB，"
-                f"动态余量 {headroom_now:.2f} GiB，"
-                f"GPU {gpu_budget:.2f} / CPU {cpu_budget:.2f} GiB；"
-                "关掉其他软件后上限会随之变大"),
-            flush=True,
-        )
         chosen = chain[0]
         if chosen.probe and gpu_budget > 0:
             # 预算有效但连最省档都装不下：解释为什么还要继续试，而不是直接报错。
@@ -436,6 +429,13 @@ class Engine:
         )
         self._print_auto_ladder(
             rungs, (chosen.device, chosen.preset.context, chosen.preset.kv_type)
+        )
+        print(
+            dim(f"当前预算（按空闲内存实时计算）：可用 {free_now:.2f} GiB，"
+                f"动态余量 {headroom_now:.2f} GiB，"
+                f"GPU {gpu_budget:.2f} / CPU {cpu_budget:.2f} GiB；"
+                "关掉其他软件后上限会随之变大"),
+            flush=True,
         )
         log_path = Path(self.log_dir) / "llama-server.log" if self.log_dir else None
         last_error: BaseException | None = None

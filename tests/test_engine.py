@@ -2046,6 +2046,14 @@ class AutomaticModeTest(unittest.TestCase):
         self.assertTrue(any("当前预算（按空闲内存实时计算）" in line and "动态余量" in line
                            for line in plain))
         self.assertTrue(any("逐档评估" in line and "含被跳过的级别" in line for line in plain))
+        # 预算行必须出现在逐档评估输出之后（先看每档结果，再看预算总览）。
+        budget_idx = next(i for i, line in enumerate(plain)
+                          if "当前预算（按空闲内存实时计算）" in line and "动态余量" in line)
+        ladder_idx = next(i for i, line in enumerate(plain)
+                          if "逐档评估" in line and "含被跳过的级别" in line)
+        self.assertGreater(budget_idx, ladder_idx)
+        last_verdict = max(i for i, line in enumerate(plain) if "] GPU，" in line or "] CPU，" in line)
+        self.assertGreater(budget_idx, last_verdict)
         verdicts = [line for line in plain if "] GPU，" in line or "] CPU，" in line]
         self.assertEqual(len(verdicts), len(rungs))
         skipped = [line for line in verdicts if "跳过" in line]
