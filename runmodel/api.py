@@ -910,9 +910,6 @@ def serve(argv: list[str] | None = None) -> int:
                 target=_idle_loop, args=(state, stop_idle), daemon=True,
             )
             idle_thread.start()
-        ladder = ", ".join(state.recovery.as_dict()["ladder"])
-        detail = f"（{ladder}）" if ladder else "（首次加载后生效）"
-        print(f"{cyan('自动恢复：')} 开启 {dim(detail)}")
         if log_dir:
             print(f"{dim('服务日志：')} {dim(str(log_dir / 'llama-server.log'))} "
                   f"{dim('（仅当显式指定 --log-dir 时写入）')}")

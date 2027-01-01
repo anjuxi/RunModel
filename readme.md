@@ -38,10 +38,10 @@ from the system OpenCL runtime directly. RunModel has no dependency on PyAMDC
   backend (restart -> KV quantization -> [partial GPU offload on discrete GPUs
   only] -> CPU fallback -> smaller context) and replays the same request on
   the new instance. Unified-memory APUs skip the partial-offload rungs: measured
-  here they are slower than pure CPU while still using VRAM. If llama-server
-  itself reports a context-size error (the pre-flight estimate can be off by a
-  few tokens), a growth rung widens the window with the cheapest legal KV type
-  and never shrinks below the known requirement again. The HTTP port never
+  here they are slower than pure CPU while still using VRAM. Prompts larger
+  than the window are rejected up front with HTTP 400 (the startup rung is
+  already the widest window the current free memory allows), so the ladder
+  only ever steps DOWN — there is no runtime window growing. The HTTP port never
   changes, so callers see no connection
   error. Runtime recovery is always on; the old opt-out flags are gone.
 - Shutdown asks llama-server to run its own `cleaning up before exit` path

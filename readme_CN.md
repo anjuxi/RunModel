@@ -15,7 +15,7 @@
 - 请求里的 `stop`、`response_format`、`seed`、`frequency_penalty`、`presence_penalty`、`top_k`、`min_p`、`repeat_penalty`、`typical_p` 会校验后透传给 llama-server；非法值和畸形 `messages` 元素直接返回 400，不触发重试或重启
 - `serve` 默认空闲 300 秒自动卸载模型释放显存，下次请求自动重载，不影响无状态设计；`--idle-timeout 0` 可常驻
 - `optimal.py` 负责最优模式与降级链；`estimate.suggest_fit` 复用同一套上下文/KV 网格，两者口径一致
-- 运行时自愈：请求报错时自动关掉模型、调参、重开新实例并重试原请求；显存不够就降档（重启 → KV 量化 → 转 CPU → 缩小上下文；独立显卡另保留部分层卸载档），上下文不够且 llama-server 已报溢出就**反向升档**（放大窗口 + 最省 KV，必要时转 CPU，且不再缩回已知需求以下；正常超窗请求在预检阶段就返回 400，不会走到这里）；统一内存的 APU 会跳过部分卸载档——本机实测它比纯 CPU 还慢且仍占显存。HTTP 端口不变，调用方无感；运行时自愈始终开启。`--no-auto-recover` 与 `--no-cpu-fallback` 已取消，避免绕过自动降级。`/health` 的 `recovery` 字段可查看当前档位、`partial_offload`、`required_context` 和历史
+- 运行时自愈：请求报错时自动关掉模型、调参、重开新实例并重试原请求；显存不够就逐档**降档**（重启 → KV 量化 → 转 CPU → 缩小上下文；独立显卡另保留部分层卸载档），阶梯只往「更省」的方向走，运行时不扩窗、不换模型——超窗请求在预检阶段就返回 400，由调用方缩短提示词或调小 `max_tokens`；统一内存的 APU 会跳过部分卸载档——本机实测它比纯 CPU 还慢且仍占显存。HTTP 端口不变，调用方无感；运行时自愈始终开启。`--no-auto-recover` 与 `--no-cpu-fallback` 已取消，避免绕过自动降级。`/health` 的 `recovery` 字段可查看当前档位、`partial_offload` 和历史
 - 关闭模型时先让 llama-server 走自带的 `cleaning up before exit` 优雅退出（实测约 0.4 秒），只有超时才强杀；子进程与父进程共用控制台，控制信号才能送达，避免驱动侧残留共享显存页。空闲卸载在锁外执行，`/health` 不会被关闭过程卡住
 - `list` 扫描时就检查 GGUF 头、是否正在写入和别名冲突，坏文件标红并说明原因
 - 直接通过系统 OpenCL 只读查询 AMD 显卡（名字、计算单元、显存），不依赖 PyAMDC

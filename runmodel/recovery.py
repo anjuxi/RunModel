@@ -8,31 +8,22 @@ the very request that failed continue on the new instance.
 The HTTP server never restarts: same port, same base_url, no connection error
 for the caller. Conversation history still belongs to the caller, so none of
 this changes the stateless design of `serve`.
+
+窗口只由启动档位决定：请求超过窗口时预检直接返回 400，运行时不再扩窗、
+也不换模型（那是调用方的决定）。因此恢复阶梯只包含「变省」的降档：
+重启回收碎片显存、降 KV 精度、转 CPU、缩上下文。
 """
 
-import re
 import time
 from dataclasses import dataclass
 
 from .backend import is_memory_error
 from .console import bold, cyan, dim, green, yellow
-from .estimate import _V_DEFAULT_SPLIT, context_rungs
 from .gpu import detect as detect_gpu
-from .presets import kv_fallback_types, next_kv_type
+from .presets import next_kv_type
 
 _V_MIN_CONTEXT = 2048
 _V_HISTORY_LIMIT = 8
-# 扩窗目标与 estimate 的启动档位同源：每档只比上一档大一点（从大往小每档折
-# 1/2^n，默认 n=6 即 1/64），不再一步翻倍。上界保留 524288（有模型原生窗口
-# 这么大），下界 4096 不变；升序是因为 context_for 找第一个 >= needed 的窗口。
-_V_CONTEXT_CHOICES = tuple(reversed(context_rungs(524288, 4096)))
-_V_CONTEXT_MARGIN = 1.25
-_V_CONTEXT_SLACK = 1024
-_V_OVERFLOW_MARKERS = (
-    "exceeds the available context size", "exceeds context",
-    "context size exceeded", "too many tokens",
-)
-_V_OVERFLOW_RE = re.compile(r"request\s*\((\d+)\s*tokens?\)", re.I)
 _V_FATAL_MARKERS = (
     "no gguf models", "no model matching", "ambiguous model", "is not loadable",
     "below the", "gpu requested, but", "cannot listen", "messages must be",
@@ -49,40 +40,13 @@ class RecoveryExhausted(RuntimeError):
     """Every rung of the ladder failed; the caller must surface the error."""
 
 
-def context_overflow_tokens(exc: BaseException) -> int | None:
-    """Read the requested token count from a context-size error, if it is one."""
-    text = str(exc)
-    if not any(marker in text.lower() for marker in _V_OVERFLOW_MARKERS):
-        return None
-    found = _V_OVERFLOW_RE.search(text)
-    return int(found.group(1)) if found else None
-
-
-def context_for(tokens: int, native: int = 0, split: int = _V_DEFAULT_SPLIT) -> int:
-    """Pick the smallest dense-rung window above the requested token count."""
-    needed = int(tokens * _V_CONTEXT_MARGIN) + _V_CONTEXT_SLACK
-    rungs = _V_CONTEXT_CHOICES if split == _V_DEFAULT_SPLIT else tuple(
-        reversed(context_rungs(524288, 4096, split=split)))
-    ceiling = min(max(rungs), native) if native else max(rungs)
-    for size in rungs:
-        if size >= needed:
-            return min(size, ceiling)
-    return ceiling
-
-
-def kv_floor(quantization: str) -> str:
-    """Cheapest KV type; every model may go down to q4_0 regardless of weights."""
-    ladder = kv_fallback_types(quantization)
-    return ladder[-1] if ladder else "f16"
-
-
 def classify_failure(exc: BaseException) -> str:
-    """Sort a request failure into fatal, context_overflow, memory, transient, unknown."""
+    """Sort a request failure into fatal, memory, transient, unknown."""
     text = str(exc).lower()
     if any(marker in text for marker in _V_FATAL_MARKERS):
         return "fatal"
-    if context_overflow_tokens(exc) is not None:
-        return "context_overflow"
+    # 超窗（request N tokens exceeds the available context size）也是 HTTP 400：
+    # 重启拿同一扇窗只会复现，缩窗更装不下，交给调用方处理。
     if is_memory_error(exc):
         return "memory"
     # A 400 is the client's or template's fault, not something a restart fixes.
@@ -122,7 +86,6 @@ def build_ladder(
     allow_cpu: bool = True,
     initial_kv: str | None = None,
     initial_context: int | None = None,
-    min_context: int = 0,
     allow_partial_offload: bool = True,
 ) -> list[Rung]:
     """Order fallback steps from cheapest to most drastic.
@@ -144,9 +107,7 @@ def build_ladder(
     """
     kv = (initial_kv or engine.kv_type or "f16").lower()
     context = int(initial_context if initial_context is not None else (engine.context_size or 0))
-    floor = max(_V_MIN_CONTEXT, int(min_context or 0))
-    # Never shrink below a window we already know the caller needs.
-    context = max(context, floor) if floor > context else context
+    floor = _V_MIN_CONTEXT
     device = engine.device
     layers = int(getattr(info, "layers", 0) or 0)
     quant = getattr(info, "quantization", "unknown")
@@ -185,10 +146,10 @@ def build_ladder(
         )
         rungs.append(cpu_rung)
 
-    # Step 4: shrink the window only above the known requirement. Shrinking
-    # below it would make long prompts fail with HTTP 400 instead of OOM.
-    # This tier lowers ONLY the context: the KV precision stays wherever the
-    # preceding rungs (or the CPU rung) left it.
+    # Step 4: shrink the window down to the floor. Shrinking below it would
+    # make even short prompts fail, so 2048 is the hard bottom. This tier
+    # lowers ONLY the context: the KV precision stays wherever the preceding
+    # rungs (or the CPU rung) left it.
     ctx_steps: list[int] = []
     ctx = context
     while ctx > floor:
@@ -220,32 +181,6 @@ def build_ladder(
     return rungs
 
 
-def build_growth_rungs(info, target: int, *, allow_cpu: bool = True) -> list[Rung]:
-    """Steps that GROW the window after a context-size error.
-
-    A long prompt needs a bigger -c, not a smaller one. Widening the window
-    costs VRAM, so pair it with the cheapest legal KV type; if the GPU still
-    refuses, fall back to CPU where system RAM is larger.
-    """
-    cheapest = kv_floor(getattr(info, "quantization", "unknown"))
-    rungs = [
-        Rung(
-            f"grow_{target}_{cheapest}",
-            f"把上下文扩到 {target}，KV 用 {cheapest}",
-            context=target, kv=cheapest, device="auto", gpu_layers=-1,
-        )
-    ]
-    if allow_cpu:
-        rungs.append(
-            Rung(
-                f"grow_{target}_cpu",
-                f"在 CPU 上把上下文扩到 {target}",
-                context=target, kv=cheapest, device="cpu", gpu_layers=0,
-            )
-        )
-    return rungs
-
-
 class RecoveryManager:
     """Owns the ladder, applies one rung per failure, and restarts the engine."""
 
@@ -268,7 +203,6 @@ class RecoveryManager:
         self.last_error: str | None = None
         self.last_kind: str | None = None
         self.last_duration_s: float | None = None
-        self.required_context: int = 0
         self._info = None
         self._initial_kv: str = "f16"
         self._initial_context: int = 0
@@ -284,26 +218,19 @@ class RecoveryManager:
         self._initial_context = int(self.engine.context_size or 0)
         self._rungs = None
         self._index = 0
-        self.required_context = 0
 
     def _ladder(self, info=None) -> list[Rung]:
         target = info or self._info
         if target is None:
             return []
         if self._rungs is None:
-            rungs = build_ladder(
+            self._rungs = build_ladder(
                 self.engine, target,
                 allow_cpu=self.allow_cpu_fallback,
                 initial_kv=self._initial_kv,
                 initial_context=self._initial_context,
-                min_context=self.required_context,
                 allow_partial_offload=self.partial_offload,
             )
-            if self.required_context > self._initial_context:
-                rungs = build_growth_rungs(
-                    target, self.required_context, allow_cpu=self.allow_cpu_fallback,
-                ) + rungs
-            self._rungs = rungs
         return self._rungs
 
     @property
@@ -326,7 +253,6 @@ class RecoveryManager:
             "last_error": self.last_error,
             "last_kind": self.last_kind,
             "last_duration_s": self.last_duration_s,
-            "required_context": self.required_context,
             "history": list(self.history[-5:]),
         }
 
@@ -350,27 +276,6 @@ class RecoveryManager:
         target = info or self._info
         if target is None:
             return False
-        if kind == "context_overflow":
-            tokens = context_overflow_tokens(exc)
-            needed = context_for(
-                tokens or 0,
-                int(getattr(target, "context", 0) or 0),
-                split=getattr(self.engine, "split", _V_DEFAULT_SPLIT),
-            )
-            if needed <= self.required_context:
-                # Already grew to that size: further restarts cannot help, so
-                # let the caller see the real HTTP 400 instead of looping.
-                return False
-            self.required_context = needed
-            self._rungs = None
-            self._index = 0
-            print(
-                cyan(
-                    f"提示词约需 {tokens} tokens：把窗口扩到 {needed}，"
-                    f"而不是缩小它"
-                ),
-                flush=True,
-            )
         rungs = self._ladder(target)
         reason = str(exc).replace("\n", " ")[:200]
         self.last_error = reason
@@ -404,11 +309,7 @@ class RecoveryManager:
             return True
         self.last_duration_s = round(time.monotonic() - started, 1)
         tried = ", ".join(rung.name for rung in rungs) or "(none)"
-        hint = (
-            "缩短提示词或腾出内存，让更大的窗口装得下"
-            if self.last_kind == "context_overflow"
-            else "腾出系统内存或换更小的模型"
-        )
+        hint = "腾出系统内存或换更小的模型"
         raise RecoveryExhausted(
             f"自动恢复已用尽（共 {self._index} 次尝试）。"
             f"已尝试：{tried}。最后错误：{reason}。"

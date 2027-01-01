@@ -39,8 +39,7 @@ from runmodel.presets import (
     Preset, kv_fallback_types, next_kv_type, quant_bits, suggest,
 )
 from runmodel.recovery import (
-    RecoveryExhausted, RecoveryManager, Rung, build_growth_rungs, build_ladder,
-    classify_failure, context_for, context_overflow_tokens, kv_floor,
+    RecoveryExhausted, RecoveryManager, Rung, build_ladder, classify_failure,
 )
 from runmodel.settings import load_settings, save_settings
 
@@ -678,7 +677,6 @@ class EstimateTest(unittest.TestCase):
 
     def test_context_rungs_split_is_configurable(self):
         from runmodel.estimate import _V_DEFAULT_SPLIT, context_rungs
-        from runmodel.recovery import _V_CONTEXT_CHOICES
 
         # 细粒度可调：输入 n 表示每档折 1/2^n，默认 n=6 即 1/64；n=1 是折半。
         self.assertEqual(_V_DEFAULT_SPLIT, 64)
@@ -697,10 +695,6 @@ class EstimateTest(unittest.TestCase):
             context_rungs(4096, split=8),
             (4096, 3584, 3072, 2560, 2048, 1792, 1536, 1280, 1024),
         )
-        # 提示词扩窗用同一套密档，不再一步翻倍。
-        self.assertGreater(len(_V_CONTEXT_CHOICES), 100)
-        self.assertEqual(_V_CONTEXT_CHOICES[0], 4096)
-        self.assertEqual(_V_CONTEXT_CHOICES[-1], 524288)
 
     def test_budget_uses_unified_physical_memory(self):
         report = GpuReport(available=True, devices=["gfx1035"], global_memory_gb=6.2, unified=True)
@@ -1369,113 +1363,15 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(args[args.index("-ngl") + 1], "18")
 
 
-class ContextGrowthTest(unittest.TestCase):
-    """A long prompt must grow the window, never shrink it further."""
+class ContextOverflowIsFatalTest(unittest.TestCase):
+    """超窗属于 HTTP 400：预检已拒绝，运行时不扩窗，重启同一扇窗只会复现。"""
 
-    def setUp(self):
-        quiet = mock.patch("runmodel.recovery.print")
-        quiet.start()
-        self.addCleanup(quiet.stop)
-
-    def _engine(self):
-        engine = Engine(context=8192, kv_requested="q8_0", device="auto")
-        engine._preset = Preset(threads=4, context=8192, kv_type="q8_0")
-        engine.close = mock.Mock()
-        engine.load = mock.Mock()
-        return engine
-
-    def _info(self):
-        return mock.Mock(
-            path=Path("E:/本地模型/Qwen3-4B-Q4_K_M.gguf"),
-            id="Qwen3_4B", quantization="Q4_K_M", layers=36,
-            context=40960, chat_template="",
+    def test_overflow_classifies_as_fatal_and_never_recovers(self):
+        exc = RuntimeError(
+            "llama-server HTTP 400: request (18247 tokens) exceeds the "
+            "available context size (8192 tokens), try increasing it"
         )
-
-    def _overflow(self, tokens=18247, available=8192):
-        return RuntimeError(
-            f"llama-server HTTP 400: request ({tokens} tokens) exceeds the "
-            f"available context size ({available} tokens), try increasing it"
-        )
-
-    def test_classify_context_overflow_and_other_400(self):
-        self.assertEqual(classify_failure(self._overflow()), "context_overflow")
-        self.assertEqual(classify_failure(RuntimeError(
-            "llama-server HTTP 400: invalid response_format")), "fatal")
-
-    def test_helpers_pick_a_safe_window_and_cheapest_kv(self):
-        self.assertEqual(context_overflow_tokens(self._overflow()), 18247)
-        self.assertEqual(context_for(18247, 40960), 24064)
-        self.assertEqual(context_for(999999, 40960), 40960)
-        self.assertEqual(context_for(1000, 40960), 4096)
-        self.assertEqual(context_for(100000, 262144), 127232)
-        self.assertEqual(kv_floor("Q4_K_M"), "q4_0")
-        self.assertEqual(kv_floor("Q8_0"), "q4_0")
-
-    def test_growth_rungs_widen_and_cheapen(self):
-        rungs = build_growth_rungs(self._info(), 32768)
-        self.assertEqual([r.name for r in rungs], ["grow_32768_q4_0", "grow_32768_cpu"])
-        self.assertEqual(rungs[0].context, 32768)
-        self.assertEqual(rungs[0].kv, "q4_0")
-        self.assertEqual(rungs[0].device, "auto")
-        self.assertEqual(rungs[0].gpu_layers, -1)
-        self.assertEqual(rungs[1].device, "cpu")
-
-    def test_ladder_never_shrinks_below_known_requirement(self):
-        engine, info = self._engine(), self._info()
-        names = [r.name for r in build_ladder(
-            engine, info, initial_kv="q8_0", initial_context=8192, min_context=32768)]
-        self.assertFalse([n for n in names if n.startswith("ctx_")])
-        self.assertFalse([n for n in names if n.startswith("both_")])
-        cpu = next(r for r in build_ladder(
-            engine, info, initial_kv="q8_0", initial_context=8192, min_context=32768)
-            if r.name == "cpu")
-        self.assertEqual(cpu.context, 32768)
-
-    def test_overflow_resets_an_exhausted_ladder_and_grows(self):
-        engine, info = self._engine(), self._info()
-        engine.load.side_effect = RuntimeError("ErrorOutOfDeviceMemory")
-        manager = RecoveryManager(engine)
-        manager.observe(info)
-        with self.assertRaises(RecoveryExhausted):
-            manager.recover(RuntimeError("ErrorOutOfDeviceMemory"))
-        self.assertEqual(manager.as_dict()["remaining"], [])
-        # A new kind of failure must revive the ladder instead of looping.
-        engine.load.side_effect = None
-        self.assertTrue(manager.recover(self._overflow()))
-        self.assertEqual(manager.required_context, 24064)
-        self.assertEqual(engine.context, 24064)
-        self.assertEqual(engine.kv_requested, "q4_0")
-        self.assertEqual(engine.device, "auto")
-        self.assertEqual(engine.gpu_layers, -1)
-        self.assertEqual(manager.current_rung, "grow_24064_q4_0")
-
-    def test_second_overflow_does_not_loop(self):
-        engine, info = self._engine(), self._info()
-        manager = RecoveryManager(engine)
-        manager.observe(info)
-        self.assertTrue(manager.recover(self._overflow()))
-        self.assertFalse(manager.recover(self._overflow(available=32768)))
-        self.assertEqual(engine.load.call_count, 1)
-
-    def test_growth_failure_falls_through_to_cpu_rung(self):
-        engine, info = self._engine(), self._info()
-        engine.load.side_effect = [RuntimeError("ErrorOutOfDeviceMemory"), None]
-        manager = RecoveryManager(engine)
-        manager.observe(info)
-        self.assertTrue(manager.recover(self._overflow()))
-        self.assertEqual(manager.current_rung, "grow_24064_cpu")
-        self.assertEqual(engine.device, "cpu")
-        self.assertEqual(engine.context, 24064)
-
-    def test_health_reports_required_context(self):
-        from runmodel.api import ApiState, health_payload
-        engine, info = self._engine(), self._info()
-        state = ApiState(engine)
-        state.recovery.observe(info)
-        state.recovery.recover(self._overflow())
-        data = health_payload(state)["recovery"]
-        self.assertEqual(data["required_context"], 24064)
-        self.assertEqual(data["last_kind"], "context_overflow")
+        self.assertEqual(classify_failure(exc), "fatal")
 
 
 class EvaluateTest(unittest.TestCase):

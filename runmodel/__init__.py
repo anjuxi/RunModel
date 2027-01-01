@@ -14,8 +14,7 @@ from .estimate import MemoryEstimate, estimate, kv_bytes, memory_budget, suggest
 from .gpu import GpuReport, available_physical_gb, detect as detect_gpu
 from .presets import Preset, suggest
 from .recovery import (
-    RecoveryExhausted, RecoveryManager, Rung, build_growth_rungs, build_ladder,
-    classify_failure, context_for, context_overflow_tokens, kv_floor,
+    RecoveryExhausted, RecoveryManager, Rung, build_ladder, classify_failure,
 )
 from .settings import Settings, load_settings, save_settings
 
@@ -30,6 +29,5 @@ __all__ = [
     "Check", "check_binary", "check_models", "check_ports", "check_processes",
     "Case", "ask", "judge", "render_markdown", "run_model",
     "Settings", "load_settings", "save_settings",
-    "RecoveryManager", "RecoveryExhausted", "Rung", "build_ladder", "build_growth_rungs",
-    "classify_failure", "context_for", "context_overflow_tokens", "kv_floor",
+    "RecoveryManager", "RecoveryExhausted", "Rung", "build_ladder", "classify_failure",
 ]

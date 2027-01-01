@@ -855,10 +855,10 @@ Auto-recovery triggered (memory): llama-server HTTP 500: ... ErrorOutOfDeviceMem
 New instance ready: GPU (Vulkan), KV q4_0, ctx 8192; retrying the failed request!
 ```
 
-**双向调整**：报错分两类，方向相反。这里的"上下文不够"指 **llama-server 已经返回溢出错误之后**的恢复兜底（字符启发式估算与真实 tokenizer 可能差几个 token）；正常超窗请求在请求入口的预检阶段就已返回 400，不会走到这里。
+**只降不升**：报错按类型分方向。这里的"上下文不够"已不存在——超窗请求在请求入口的预检阶段就返回 400（附所需 token 数与建议），由调用方缩短提示词或调小 `max_tokens`；启动档位已是当前空闲内存下逐级降级选出的最宽窗口，运行时扩窗只会拿同一份资源重演 OOM，所以恢复阶梯**只往更省的方向走**，没有升档。
 
 - 显存不够（`OutOfDeviceMemory`、`decode() failed`）→ 往**降**显存的方向走下面的阶梯；
-- 上下文不够（`request (N tokens) exceeds the available context size`）→ 往**升**上下文的方向走：解析出 N，自动挑一个够用的窗口（如 18247 tokens → 24064），同时把 KV 降到最省档 `q4_0`（每个模型都可用，不受权重量化约束），GPU 放不下就转 CPU 跑大窗口。升档会**重建并复位阶梯**，所以就算之前已经"耗尽"，遇到长 prompt 仍能活过来；之后降档也不会再把窗口缩到已知需求以下。
+- 超窗（`request (N tokens) exceeds the available context size`）→ 属于 HTTP 400，直接返回给调用方，不进恢复阶梯。
 
 阶梯顺序（先试代价小的，且尽量保住 ClenWT 需要的长上下文）：
 
@@ -868,8 +868,7 @@ New instance ready: GPU (Vulkan), KV q4_0, ctx 8192; retrying the failed request
 | `kv_q8_0` / `kv_q4_0` | 降 KV cache 精度 | 实测最有效；每个模型都能降到 `q4_0`，不受权重量化位数限制 |
 | `offload_18` / `offload_9`（仅独立显卡） | 只把一半/四分之一层放 GPU，其余在 CPU | 独显上比纯 CPU 快且能腾显存；**统一内存的 APU 会自动跳过这两档**——本机实测 6.0 tok/s，反而比纯 CPU 的 9.0 慢还占显存 |
 | `cpu` | 放弃 GPU，改走 CPU，并恢复初始上下文和 KV 精度 | 系统内存比 6.22GB Vulkan 窗口大得多，通常一下就活过来；APU 上排在 KV 档之后 |
-| `grow_24064_q4_0` / `grow_24064_cpu` | 上下文不够时**反向升档**：放大窗口 + 最省 KV，必要时转 CPU | 见上方「双向调整」；排在降档阶梯之前 |
-| `ctx_4096` / `ctx_2048` | 缩小上下文窗口 | 最后手段；**只会缩到已知需求之上**，窗口变小后超长 prompt 会直接失败，所以排在 CPU 之后 |
+| `ctx_4096` / `ctx_2048` | 缩小上下文窗口 | 最后手段；缩到 2048 为止，窗口变小后超长 prompt 会直接失败，所以排在 CPU 之后 |
 
 自动恢复默认开启，没有关闭开关；CPU 兜底也在阶梯里，同样不需要（也不能）手动指定。
 
@@ -885,11 +884,9 @@ python main.py serve --help
 **启动成功后的终端输出**
 
 ```text
-自动最优模式：GPU，上下文 127232，KV q4_0
 已预加载：Huihui-Qwen3.5-4B-abliterated-Q4_K_M（Huihui-Qwen3.5-4B-abliterated-Q4_K_M.gguf）；运行于 GPU (Vulkan)，KV q4_0
 服务地址 http://127.0.0.1:8080/v1（运行模式：按模型自动选择最优，显存不足自动降级）
 空闲超时：300 秒（卸载模型，下次请求再加载）
-自动恢复：开启（restart, kv_q8_0, kv_q4_0, cpu, ctx_*）
 服务日志：未启用（不记录任何对话内容）
 ```
 
@@ -953,7 +950,7 @@ curl.exe -s http://127.0.0.1:8080/health
     "attempts": 0, "ladder": ["restart", "kv_q8_0", "kv_q4_0", "cpu", "ctx_4096"],
     "remaining": ["restart", "kv_q8_0", "kv_q4_0", "cpu", "ctx_4096"],
     "last_error": null, "last_kind": null, "last_duration_s": null,
-    "required_context": 0, "history": []
+    "history": []
   }
 }
 ```
@@ -965,7 +962,7 @@ curl.exe -s http://127.0.0.1:8080/health
 - `memory_estimate` 复用 `estimate` 的估算口径：权重 + KV + 计算缓冲，`fits` 表示是否在启动时的预算内。`budget_gib` 是启动时快照（模型加载后可用内存已被占用，实时重算会低估而误报 `fits`），但 `free_now_gib`、`headroom_now_gib`、`budget_now_gib` 三个字段是**每次 `/health` 实时读取**的动态资源，不会拿旧数字冒充当前状态。
 - `idle` 反映 `--idle-timeout` 状态（默认 300 秒）；用 `--idle-timeout 0` 关闭后 `timeout_s` 和 `remaining_s` 才是 `0` / `null`。
 - `think` 是启动时选择的思考开关（`--think` / `--no-think` / 交互询问），与响应里的 `reasoning_content` 行为对应。
-- `recovery` 是自动故障恢复的状态：`current` 当前档位、`attempts` 已走档数、`ladder`/`remaining` 完整与剩余阶梯、`partial_offload` 是否保留部分卸载档（统一内存 APU 为 `false`）、`last_error` 最近触发原因、`last_kind` 错误类别（含 `context_overflow`）、`last_duration_s` 最近一次重启耗时、`required_context` 已知的最小可用窗口（升档后不再往下缩）、`history` 最近 5 次降档记录（含成功/失败）。详见示例 9c。
+- `recovery` 是自动故障恢复的状态：`current` 当前档位、`attempts` 已走档数、`ladder`/`remaining` 完整与剩余阶梯、`partial_offload` 是否保留部分卸载档（统一内存 APU 为 `false`）、`last_error` 最近触发原因、`last_kind` 错误类别（`memory` / `transient` / `unknown`；超窗属于 HTTP 400，不进恢复阶梯）、`last_duration_s` 最近一次重启耗时、`history` 最近 5 次降档记录（含成功/失败）。详见示例 9c。
 
 未加载模型时 `ready` 为 `false`，`model` 和 `memory_estimate` 字段不存在，`context.used` 为 0。
 
@@ -1729,7 +1726,7 @@ Get-Content .\logs\llama-server.log -Tail 40
 
 **报 `exceeds the available context size`（HTTP 400）**
 
-提示词比启动时的 `-c` 还长（例如「内容总监」收敛提案时堆到 18247 tokens）。预检会把「提示词估算 + `max_tokens`」与当前窗口比较，超出就直接返回 400 并给出可设的 `max_tokens` 上限；请缩短提示词、调小 `max_tokens`，或换更大上下文的模型后重启服务。只有 llama-server 自己报溢出（字符估算与真实 tokenizer 有偏差）时，自愈阶梯才会反向升档，可用 `/health` 的 `recovery.required_context` 看它升到了多少。
+提示词比启动时的 `-c` 还长（例如「内容总监」收敛提案时堆到 18247 tokens）。预检会把「提示词估算 + `max_tokens`」与当前窗口比较，超出就直接返回 400 并给出可设的 `max_tokens` 上限；请缩短提示词、调小 `max_tokens`，或换更大上下文的模型后重启服务。运行时不会自动扩窗或换模型。
 
 **500 或加载提示 `Not enough memory to load ...`**
 

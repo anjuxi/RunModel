@@ -47,7 +47,6 @@ class ApiAdaptTest(unittest.TestCase):
         engine.models.return_value = [engine.active, _info("Qwen3.5-4B", 262144)]
         state = ApiState(engine)
         state.recovery = mock.MagicMock()
-        state.recovery.required_context = 0
         return state
 
     def _reject(self, state, tokens, max_tokens=4096):
